@@ -1,0 +1,23 @@
+[
+  {"id": "M1", "file": "pricing.py", "find": "subtotal >= 50", "replace": "subtotal > 50",
+   "why": "free-shipping boundary off by one (exactly 50.00 pays shipping)"},
+  {"id": "M2", "file": "pricing.py", "find": "        return 15.00", "replace": "        return 15.00 if subtotal < 50 else 0.0",
+   "why": "free shipping leaks to international orders"},
+  {"id": "M3", "file": "pricing.py", "find": "COUPONS.get(code.upper())", "replace": "COUPONS.get(code)",
+   "why": "coupon codes become case-sensitive"},
+  {"id": "M4", "file": "pricing.py", "find": "\"SAVE25\": 0.25", "replace": "\"SAVE25\": 0.20",
+   "why": "wrong discount rate for SAVE25"},
+  {"id": "M5", "file": "pricing.py", "find": "    return 5.99", "replace": "    return 4.99",
+   "why": "wrong domestic shipping price"},
+  {"id": "M6", "file": "pricing.py", "find": "price * qty", "replace": "price",
+   "why": "quantity ignored in subtotal"},
+  {"id": "M7", "file": "pricing.py",
+   "find": "    subtotal = apply_coupon(subtotal, coupon)\n    return round(subtotal + shipping_cost(subtotal, country), 2)",
+   "replace": "    discounted = apply_coupon(subtotal, coupon)\n    return round(discounted + shipping_cost(subtotal, country), 2)",
+   "why": "free shipping judged on the pre-discount subtotal"},
+  {"id": "M8", "file": "pricing.py", "find": "raise ValueError(f\"unknown coupon: {code}\")", "replace": "return subtotal",
+   "why": "unknown coupons silently ignored"},
+  {"id": "M9", "file": "pricing.py", "find": "max(discounted, 0)", "replace": "discounted",
+   "why": "drop the clamp at zero (no coupon rate reaches 100%, so nothing can go negative)",
+   "equivalent": true}
+]

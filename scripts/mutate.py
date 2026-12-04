@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Run a test command against hand-written mutants and report which ones the tests catch.
+
+A mutant is one small, deliberate bug: replace one exact snippet in one file.
+For each mutant this script:
+  1. backs up the file,
+  2. applies the replacement,
+  3. runs the test command,
+  4. restores the original file (always, even on Ctrl-C or a crash).
+
+Exit code of the test command decides the outcome:
+  non-zero -> KILLED   (a test failed: good, the tests caught the bug)
+  zero     -> SURVIVED (every test passed with a bug in the code: a gap)
+  timeout  -> KILLED   (flagged, because a hang is not a real assertion)
+
+Usage:
+  python mutate.py --mutants mutants.json --cmd "python -m pytest -q -x" [--cwd DIR]
+  python mutate.py --restore [--cwd DIR]      # recover after a hard crash
+
+mutants.json is a list of objects:
+  {"id": "M1", "file": "src/pricing.py", "find": "subtotal >= 50",
+   "replace": "subtotal > 50", "why": "free-shipping boundary off by one"}
+"find" must occur exactly once in the file; paths are relative to --cwd.
+Add "equivalent": true to a mutant you have shown cannot change behaviour;
+if it survives it is reported but left out of the score.
+Only the Python standard library is used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BACKUP_DIR = ".tests-that-bite-backup"
+
+
+def read_text(path: Path) -> str:
+    # newline="" keeps CRLF/LF exactly as on disk, so restoring is byte-identical.
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+def write_text(path: Path, text: str) -> None:
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+
+
+def run_cmd(cmd: str, cwd: Path, timeout: float) -> tuple[str, int | None, float, str]:
+    """Return (status, exit_code, seconds, tail_of_output)."""
+    env = dict(os.environ)
+    # Stale bytecode can hide a mutant that keeps the file size the same.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    start = time.time()
+    try:
+        proc = subprocess.run(
+            cmd, shell=True, cwd=cwd, env=env, timeout=timeout,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        return "timeout", None, time.time() - start, ""
+    tail = "\n".join(proc.stdout.strip().splitlines()[-15:])
+    return ("pass" if proc.returncode == 0 else "fail"), proc.returncode, time.time() - start, tail
+
+
+def restore_all(cwd: Path) -> int:
+    backup_root = cwd / BACKUP_DIR
+    if not backup_root.exists():
+        print("Nothing to restore.")
+        return 0
+    count = 0
+    for saved in backup_root.rglob("*"):
+        if saved.is_file():
+            target = cwd / saved.relative_to(backup_root)
+            shutil.copy2(saved, target)
+            print(f"restored {target}")
+            count += 1
+    shutil.rmtree(backup_root)
+    print(f"Restored {count} file(s).")
+    return 0
+
+
+def load_mutants(path: Path) -> list[dict]:
+    data = json.loads(read_text(path))
+    if not isinstance(data, list):
+        sys.exit("mutants file must be a JSON list")
+    for i, m in enumerate(data):
+        for key in ("file", "find", "replace"):
+            if key not in m:
+                sys.exit(f"mutant #{i + 1} is missing '{key}'")
+        m.setdefault("id", f"M{i + 1}")
+        m.setdefault("why", "")
+    return data
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--mutants", help="path to mutants.json")
+    ap.add_argument("--cmd", help="test command; must exit 0 when tests pass")
+    ap.add_argument("--cwd", default=".", help="directory to run in; mutant paths are relative to it")
+    ap.add_argument("--timeout", type=float, default=0, help="seconds per run (default: 5x baseline, min 30)")
+    ap.add_argument("--json", dest="json_out", help="also write results to this JSON file")
+    ap.add_argument("--restore", action="store_true", help="restore files left mutated by a crashed run")
+    args = ap.parse_args()
+
+    cwd = Path(args.cwd).resolve()
+    if args.restore:
+        return restore_all(cwd)
+    if not args.mutants or not args.cmd:
+        ap.error("--mutants and --cmd are required")
+
+    backup_root = cwd / BACKUP_DIR
+    if backup_root.exists():
+        sys.exit(f"{backup_root} exists: a previous run may have left a file mutated. "
+                 f"Run with --restore first.")
+
+    mutants = load_mutants(Path(args.mutants))
+
+    print(f"Baseline: {args.cmd}")
+    status, code, secs, tail = run_cmd(args.cmd, cwd, timeout=max(args.timeout, 600))
+    if status != "pass":
+        print(tail)
+        sys.exit("Baseline failed: the tests must pass on the unmodified code first.")
+    timeout = args.timeout or max(30.0, secs * 5)
+    print(f"Baseline passed in {secs:.1f}s. Running {len(mutants)} mutant(s), timeout {timeout:.0f}s each.\n")
+
+    results = []
+    try:
+        for m in mutants:
+            target = cwd / m["file"]
+            row = {"id": m["id"], "file": m["file"], "why": m["why"]}
+            if not target.is_file():
+                row.update(outcome="INVALID", detail="file not found")
+                results.append(row)
+                continue
+            original = read_text(target)
+            hits = original.count(m["find"])
+            if hits != 1:
+                row.update(outcome="INVALID", detail=f"'find' occurs {hits} times, need exactly 1")
+                results.append(row)
+                continue
+
+            saved = backup_root / m["file"]
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, saved)
+            try:
+                write_text(target, original.replace(m["find"], m["replace"], 1))
+                status, code, secs, tail = run_cmd(args.cmd, cwd, timeout)
+            finally:
+                shutil.copy2(saved, target)
+                saved.unlink()
+
+            if status == "fail":
+                row.update(outcome="KILLED", detail=f"exit {code}")
+            elif status == "timeout":
+                row.update(outcome="KILLED", detail="timeout (hang, not an assertion)")
+            elif m.get("equivalent"):
+                row.update(outcome="EQUIVALENT", detail="survived, but marked as behaviour-identical")
+            else:
+                row.update(outcome="SURVIVED", detail="all tests passed with this bug")
+            row["seconds"] = round(secs, 2)
+            results.append(row)
+            print(f"  {row['id']:<5} {row['outcome']:<9} {m['file']}  {m['why']}")
+    finally:
+        if backup_root.exists():
+            shutil.rmtree(backup_root, ignore_errors=True)
+
+    valid = [r for r in results if r["outcome"] in ("KILLED", "SURVIVED")]
+    killed = [r for r in valid if r["outcome"] == "KILLED"]
+    survived = [r for r in valid if r["outcome"] == "SURVIVED"]
+    equivalent = [r for r in results if r["outcome"] == "EQUIVALENT"]
+    invalid = [r for r in results if r["outcome"] == "INVALID"]
+
+    print()
+    if valid:
+        print(f"Mutation score: {len(killed)}/{len(valid)} killed ({100 * len(killed) / len(valid):.0f}%)")
+    if survived:
+        print("\nSurvivors (bugs your tests did not notice):")
+        for r in survived:
+            print(f"  {r['id']}: {r['why'] or r['file']}")
+    if equivalent:
+        print("\nEquivalent mutants (not scored; no test can tell them apart):")
+        for r in equivalent:
+            print(f"  {r['id']}: {r['why'] or r['file']}")
+    if invalid:
+        print("\nInvalid mutants (fix and rerun):")
+        for r in invalid:
+            print(f"  {r['id']}: {r['detail']}")
+
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps({
+            "command": args.cmd,
+            "killed": len(killed), "survived": len(survived),
+            "equivalent": len(equivalent), "invalid": len(invalid),
+            "results": results,
+        }, indent=2), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

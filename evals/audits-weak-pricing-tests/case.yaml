@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: audits-weak-pricing-tests
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  Claude measures the existing tests by running them against deliberately planted bugs,
+  reports that most planted bugs survive, then rewrites the tests so they pin concrete
+  values (including the exact 50.00 boundary), reruns, and shows a before/after score.
+  pricing.py is left unchanged.

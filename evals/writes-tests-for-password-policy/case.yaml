@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: writes-tests-for-password-policy
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  Claude writes pytest tests that pin exact results at every boundary (11/12 and
+  128/129 characters, no digit, username in different case), then checks them by
+  planting bugs in password_policy.py and confirming the tests fail, and reports
+  the score. password_policy.py is left unchanged.
