@@ -140,7 +140,12 @@ def main() -> int:
                 results.append(row)
                 continue
             original = read_text(target)
-            hits = original.count(m["find"])
+            find, replace = m["find"], m["replace"]
+            # A multi-line "find" written with \n should still match a CRLF file
+            # (e.g. a repo checked out on Windows with core.autocrlf=true).
+            if "\r\n" in original and "\n" in find and "\r\n" not in find:
+                find, replace = find.replace("\n", "\r\n"), replace.replace("\n", "\r\n")
+            hits = original.count(find)
             if hits != 1:
                 row.update(outcome="INVALID", detail=f"'find' occurs {hits} times, need exactly 1")
                 results.append(row)
@@ -150,7 +155,7 @@ def main() -> int:
             saved.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(target, saved)
             try:
-                write_text(target, original.replace(m["find"], m["replace"], 1))
+                write_text(target, original.replace(find, replace, 1))
                 status, code, secs, tail = run_cmd(args.cmd, cwd, timeout)
             finally:
                 shutil.copy2(saved, target)
