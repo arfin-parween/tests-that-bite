@@ -2,6 +2,8 @@
 
 **Day 1 of [30 Days of Claude Skills](https://github.com/arfin-parween/30-days-of-claude-skills)**
 
+![Before and after: the original 7 tests caught 1 of 8 planted bugs; after the skill, the tests catch 8 of 8](assets/before-after.png)
+
 Your AI wrote 7 tests. They're all green. They caught **1 of 8** real bugs.
 
 `tests-that-bite` makes Claude prove its tests work: it plants small, realistic bugs in your code, runs your suite, and keeps strengthening the tests until every bug gets caught.
