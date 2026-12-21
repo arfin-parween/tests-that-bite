@@ -8,7 +8,8 @@ For each mutant this script:
   3. runs the test command,
   4. restores the original file (always, even on Ctrl-C or a crash).
 
-Exit code of the test command decides the outcome:
+Python mutants that fail to compile are INVALID and excluded from the score.
+For the remaining mutants, the test command decides the outcome:
   non-zero -> KILLED   (a test failed: good, the tests caught the bug)
   zero     -> SURVIVED (every test passed with a bug in the code: a gap)
   timeout  -> KILLED   (flagged, because a hang is not a real assertion)
@@ -151,11 +152,20 @@ def main() -> int:
                 results.append(row)
                 continue
 
+            mutated = original.replace(find, replace, 1)
+            if target.suffix == ".py":
+                try:
+                    compile(mutated, str(target), "exec", dont_inherit=True)
+                except SyntaxError as exc:
+                    row.update(outcome="INVALID", detail=f"{target.name}:{exc.lineno}: {exc.msg}")
+                    results.append(row)
+                    continue
+
             saved = backup_root / m["file"]
             saved.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(target, saved)
             try:
-                write_text(target, original.replace(find, replace, 1))
+                write_text(target, mutated)
                 status, code, secs, tail = run_cmd(args.cmd, cwd, timeout)
             finally:
                 shutil.copy2(saved, target)
