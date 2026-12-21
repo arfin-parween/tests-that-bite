@@ -17,6 +17,11 @@ Usage:
   python mutate.py --mutants mutants.json --cmd "python -m pytest -q -x" [--cwd DIR]
   python mutate.py --restore [--cwd DIR]      # recover after a hard crash
 
+Add --fail-under PERCENT to use the score as a CI gate: the script then
+exits non-zero when the mutation score is below PERCENT, when any mutant
+is invalid, or when no mutant was scored. Without it, a completed run
+always exits 0.
+
 mutants.json is a list of objects:
   {"id": "M1", "file": "src/pricing.py", "find": "subtotal >= 50",
    "replace": "subtotal > 50", "why": "free-shipping boundary off by one"}
@@ -145,7 +150,12 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=0, help="seconds per run (default: 5x baseline, min 30)")
     ap.add_argument("--json", dest="json_out", help="also write results to this JSON file")
     ap.add_argument("--restore", action="store_true", help="restore files left mutated by a crashed run")
+    ap.add_argument("--fail-under", type=float, metavar="PERCENT",
+                    help="exit non-zero if the mutation score is below PERCENT, "
+                         "if any mutant is invalid, or if no mutant was scored")
     args = ap.parse_args()
+    if args.fail_under is not None and not 0 <= args.fail_under <= 100:
+        ap.error("--fail-under must be between 0 and 100")
 
     cwd = Path(args.cwd).resolve()
     if args.restore:
@@ -250,6 +260,19 @@ def main() -> int:
             "equivalent": len(equivalent), "invalid": len(invalid),
             "results": results,
         }, indent=2), encoding="utf-8")
+
+    if args.fail_under is not None:
+        problems = []
+        if invalid:
+            problems.append(f"{len(invalid)} invalid mutant(s)")
+        if not valid:
+            problems.append("no mutants were scored")
+        elif 100 * len(killed) / len(valid) < args.fail_under:
+            problems.append(f"mutation score {100 * len(killed) / len(valid):.0f}% "
+                            f"is below --fail-under {args.fail_under:g}%")
+        if problems:
+            print("\nFAIL: " + "; ".join(problems) + ".")
+            return 1
     return 0
 
 
