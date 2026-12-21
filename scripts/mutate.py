@@ -33,8 +33,10 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -57,17 +59,52 @@ def run_cmd(cmd: str, cwd: Path, timeout: float) -> tuple[str, int | None, float
     env = dict(os.environ)
     # Stale bytecode can hide a mutant that keeps the file size the same.
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    start = time.time()
-    try:
-        proc = subprocess.run(
-            cmd, shell=True, cwd=cwd, env=env, timeout=timeout,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace",
+    start = time.monotonic()
+    options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+               if os.name == "nt" else {"start_new_session": True})
+    # A descendant can inherit a pipe and keep communicate() blocked after its
+    # shell is killed. A file also preserves partial output without that wait.
+    with tempfile.TemporaryFile() as output:
+        proc = subprocess.Popen(
+            cmd, shell=True, cwd=cwd, env=env,
+            stdout=output, stderr=subprocess.STDOUT, **options,
         )
-    except subprocess.TimeoutExpired:
-        return "timeout", None, time.time() - start, ""
-    tail = "\n".join(proc.stdout.strip().splitlines()[-15:])
-    return ("pass" if proc.returncode == 0 else "fail"), proc.returncode, time.time() - start, tail
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            stop_process_tree(proc)
+            status, code = "timeout", None
+        except BaseException:
+            # Stop tests before the caller restores a mutated source file.
+            stop_process_tree(proc)
+            raise
+        else:
+            status = "pass" if proc.returncode == 0 else "fail"
+            code = proc.returncode
+        output.seek(0)
+        text = output.read().decode("utf-8", errors="replace")
+    tail = "\n".join(text.strip().splitlines()[-15:])
+    return status, code, time.monotonic() - start, tail
+
+
+def stop_process_tree(proc: subprocess.Popen) -> None:
+    """Stop the command and its descendants, then reap the command's shell."""
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            )
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # The group has already exited.
+    finally:
+        # taskkill may fail, or the shell may exit during cleanup.
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
 
 
 def restore_all(cwd: Path) -> int:
