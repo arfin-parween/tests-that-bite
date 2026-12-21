@@ -11,7 +11,9 @@ For each mutant this script:
 Exit code of the test command decides the outcome:
   non-zero -> KILLED   (a test failed: good, the tests caught the bug)
   zero     -> SURVIVED (every test passed with a bug in the code: a gap)
-  timeout  -> KILLED   (flagged, because a hang is not a real assertion)
+  timeout  -> TIMEOUT  (detected, but a hang is not a real assertion)
+
+KILLED and TIMEOUT both count as detected in the mutation score.
 
 Usage:
   python mutate.py --mutants mutants.json --cmd "python -m pytest -q -x" [--cwd DIR]
@@ -209,7 +211,8 @@ def main() -> int:
             if status == "fail":
                 row.update(outcome="KILLED", detail=f"exit {code}")
             elif status == "timeout":
-                row.update(outcome="KILLED", detail="timeout (hang, not an assertion)")
+                row.update(outcome="TIMEOUT", detail="timeout (hang, not an assertion)",
+                           timeout_seconds=timeout)
             elif m.get("equivalent"):
                 row.update(outcome="EQUIVALENT", detail="survived, but marked as behaviour-identical")
             else:
@@ -221,15 +224,22 @@ def main() -> int:
         if backup_root.exists():
             shutil.rmtree(backup_root, ignore_errors=True)
 
-    valid = [r for r in results if r["outcome"] in ("KILLED", "SURVIVED")]
+    valid = [r for r in results if r["outcome"] in ("KILLED", "TIMEOUT", "SURVIVED")]
     killed = [r for r in valid if r["outcome"] == "KILLED"]
+    timed_out = [r for r in valid if r["outcome"] == "TIMEOUT"]
     survived = [r for r in valid if r["outcome"] == "SURVIVED"]
     equivalent = [r for r in results if r["outcome"] == "EQUIVALENT"]
     invalid = [r for r in results if r["outcome"] == "INVALID"]
 
     print()
     if valid:
-        print(f"Mutation score: {len(killed)}/{len(valid)} killed ({100 * len(killed) / len(valid):.0f}%)")
+        detected = len(killed) + len(timed_out)
+        print(f"Mutation score: {detected}/{len(valid)} detected ({100 * detected / len(valid):.0f}%)")
+    if timed_out:
+        print("\nTimed out (hangs, not failed assertions):")
+        for r in timed_out:
+            print(f"  {r['id']}: {r['seconds']:.2f}s elapsed, "
+                  f"limit {r['timeout_seconds']:g}s; {r['why'] or r['file']}")
     if survived:
         print("\nSurvivors (bugs your tests did not notice):")
         for r in survived:
@@ -247,6 +257,7 @@ def main() -> int:
         Path(args.json_out).write_text(json.dumps({
             "command": args.cmd,
             "killed": len(killed), "survived": len(survived),
+            "timeout": len(timed_out),
             "equivalent": len(equivalent), "invalid": len(invalid),
             "results": results,
         }, indent=2), encoding="utf-8")
