@@ -98,6 +98,10 @@ Avoid crude mutants (delete the body, return null everywhere, throw unconditiona
 | `db.commit()` | removed | write silently dropped |
 | event emitted after success | emitted before | notification for a failed action |
 | `user.updated_at = now()` | removed | audit trail missing |
+| `send_receipt(to=order.receipt_contact)` | `send_receipt(to=order.shipping_contact)` | receipt uses the shipping contact instead when the two differ |
+| `export_summary(include_totals=options.include_totals)` | `export_summary(include_totals=True)` | the export includes totals even when the caller turns them off |
+
+For a mocked collaborator, `assert_called_once()` passes for these mutants as well as the originals. Use inputs that differ and check the exact arguments: with distinct receipt and shipping contacts, assert `send_receipt.assert_called_once_with(to="receipt@example.test")`; with totals turned off, assert `export_summary.assert_called_once_with(include_totals=False)`.
 
 ## 8. Async and concurrency
 | Original | Mutant | Bug it simulates |
