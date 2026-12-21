@@ -20,7 +20,8 @@ Usage:
 mutants.json is a list of objects:
   {"id": "M1", "file": "src/pricing.py", "find": "subtotal >= 50",
    "replace": "subtotal > 50", "why": "free-shipping boundary off by one"}
-"find" must occur exactly once in the file; paths are relative to --cwd.
+"find" must occur exactly once in the file; paths are relative to --cwd
+and must stay inside it.
 Add "equivalent": true to a mutant you have shown cannot change behaviour;
 if it survives it is reported but left out of the score.
 Only the Python standard library is used.
@@ -133,8 +134,15 @@ def main() -> int:
     results = []
     try:
         for m in mutants:
-            target = cwd / m["file"]
+            target = Path(os.path.normpath(cwd / m["file"]))
             row = {"id": m["id"], "file": m["file"], "why": m["why"]}
+            try:
+                rel = target.relative_to(cwd)
+            except ValueError:
+                # Its backup would land outside BACKUP_DIR and could overwrite another file.
+                row.update(outcome="INVALID", detail="file is outside --cwd")
+                results.append(row)
+                continue
             if not target.is_file():
                 row.update(outcome="INVALID", detail="file not found")
                 results.append(row)
@@ -151,7 +159,7 @@ def main() -> int:
                 results.append(row)
                 continue
 
-            saved = backup_root / m["file"]
+            saved = backup_root / rel
             saved.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(target, saved)
             try:
