@@ -1,5 +1,6 @@
 """End-to-end check for the documented pricing example scores."""
 
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -11,8 +12,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "pricing"
+HAS_PYTEST = importlib.util.find_spec("pytest") is not None
 
 
+@unittest.skipUnless(HAS_PYTEST, "pytest is not installed")
 class PricingExampleScoreTests(unittest.TestCase):
     def test_pricing_example_scores_one_of_eight_then_eight_of_eight(self):
         with tempfile.TemporaryDirectory() as directory:
