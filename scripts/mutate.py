@@ -107,6 +107,12 @@ def stop_process_tree(proc: subprocess.Popen) -> None:
         proc.wait(timeout=5)
 
 
+def refresh_mtime(target: Path) -> None:
+    # A restored source must be newer than build output from the mutant.
+    # Leave the access time copied from the backup alone.
+    os.utime(target, ns=(target.stat().st_atime_ns, time.time_ns()))
+
+
 def restore_all(cwd: Path) -> int:
     backup_root = cwd / BACKUP_DIR
     if not backup_root.exists():
@@ -117,6 +123,7 @@ def restore_all(cwd: Path) -> int:
         if saved.is_file():
             target = cwd / saved.relative_to(backup_root)
             shutil.copy2(saved, target)
+            refresh_mtime(target)
             print(f"restored {target}")
             count += 1
     shutil.rmtree(backup_root)
@@ -204,6 +211,7 @@ def main() -> int:
                 status, code, secs, tail = run_cmd(args.cmd, cwd, timeout)
             finally:
                 shutil.copy2(saved, target)
+                refresh_mtime(target)
                 saved.unlink()
 
             if status == "fail":
