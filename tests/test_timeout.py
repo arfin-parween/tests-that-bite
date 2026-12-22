@@ -1,13 +1,16 @@
 """Exercise real subprocesses so a killed shell cannot hide a live test process."""
 
 import importlib.util
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,10 +95,43 @@ class TimeoutTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertLess(time.monotonic() - start, 4)
                     report = json.loads((cwd / "results.json").read_text(encoding="utf-8"))
-                    self.assertEqual(report["results"][0]["outcome"], "KILLED")
+                    self.assertEqual(report["results"][0]["outcome"], "TIMEOUT")
+                    self.assertEqual(report["timeout"], 1)
+                    self.assertEqual(report["killed"], 0)
+                    self.assertEqual(report["results"][0]["timeout_seconds"], 1)
+                    self.assertIn("1/1 detected (100%)", result.stdout)
+                    self.assertIn("Timed out", result.stdout)
                     self.assertEqual(report["results"][0]["detail"], "timeout (hang, not an assertion)")
                     self.assertEqual((cwd / "subject.py").read_bytes(), source)
                     self.assertFalse((cwd / mutate.BACKUP_DIR).exists())
+
+    def test_mixed_outcomes_keep_timeouts_in_score(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory)
+            source = cwd / "subject.py"
+            source.write_text("value = 1\n", encoding="utf-8")
+            mutants = cwd / "mutants.json"
+            mutants.write_text(json.dumps([
+                dict(id=name, file="subject.py", find="value = 1", replace="value = 2",
+                     equivalent=name == "equivalent")
+                for name in ("failed", "hang", "survivor", "equivalent")
+            ] + [dict(id="invalid", file="missing.py", find="x", replace="y")]), encoding="utf-8")
+            output = io.StringIO()
+            with patch.object(sys, "argv", [
+                "mutate.py", "--cwd", str(cwd), "--mutants", str(mutants),
+                "--cmd", "synthetic", "--timeout", "2", "--json", str(cwd / "results.json"),
+            ]), patch.object(mutate, "run_cmd", side_effect=[
+                ("pass", 0, 0.1, ""), ("fail", 1, 0.2, ""),
+                ("timeout", None, 2.1, ""), ("pass", 0, 0.2, ""), ("pass", 0, 0.2, ""),
+            ]), redirect_stdout(output):
+                self.assertEqual(mutate.main(), 0)
+            report = json.loads((cwd / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual({key: report[key] for key in (
+                "killed", "timeout", "survived", "equivalent", "invalid"
+            )}, dict(killed=1, timeout=1, survived=1, equivalent=1, invalid=1))
+            self.assertIn("2/3 detected (67%)", output.getvalue())
+            self.assertIn("hang: 2.10s elapsed, limit 2s", output.getvalue())
+            self.assertEqual(source.read_text(encoding="utf-8"), "value = 1\n")
 
 
 if __name__ == "__main__":
