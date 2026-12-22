@@ -75,3 +75,7 @@ Any language and test runner. The script only needs Python 3 and a test command 
 ## Safety
 
 The script backs up each file before mutating it and restores it after every run, including on Ctrl-C. If something kills it mid-run, `python mutate.py --restore --cwd <project>` puts everything back. It refuses to start if a previous run left a backup behind.
+
+## Contributing
+
+Contributions are welcome, including your first one. Pick a [`good first issue`](https://github.com/arfin-parween/tests-that-bite/issues?q=is%3Aopen+label%3A%22good+first+issue%22) and see [CONTRIBUTING.md](CONTRIBUTING.md) to get started.

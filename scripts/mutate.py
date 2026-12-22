@@ -12,7 +12,9 @@ Python mutants that fail to compile are INVALID and excluded from the score.
 For the remaining mutants, the test command decides the outcome:
   non-zero -> KILLED   (a test failed: good, the tests caught the bug)
   zero     -> SURVIVED (every test passed with a bug in the code: a gap)
-  timeout  -> KILLED   (flagged, because a hang is not a real assertion)
+  timeout  -> TIMEOUT  (detected, but a hang is not a real assertion)
+
+KILLED and TIMEOUT both count as detected in the mutation score.
 
 Usage:
   python mutate.py --mutants mutants.json --cmd "python -m pytest -q -x" [--cwd DIR]
@@ -21,7 +23,8 @@ Usage:
 mutants.json is a list of objects:
   {"id": "M1", "file": "src/pricing.py", "find": "subtotal >= 50",
    "replace": "subtotal > 50", "why": "free-shipping boundary off by one"}
-"find" must occur exactly once in the file; paths are relative to --cwd.
+"find" must occur exactly once in the file; paths are relative to --cwd
+and must stay inside it.
 Add "equivalent": true to a mutant you have shown cannot change behaviour;
 if it survives it is reported but left out of the score.
 Only the Python standard library is used.
@@ -33,8 +36,10 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -57,17 +62,58 @@ def run_cmd(cmd: str, cwd: Path, timeout: float) -> tuple[str, int | None, float
     env = dict(os.environ)
     # Stale bytecode can hide a mutant that keeps the file size the same.
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    start = time.time()
-    try:
-        proc = subprocess.run(
-            cmd, shell=True, cwd=cwd, env=env, timeout=timeout,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace",
+    start = time.monotonic()
+    options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+               if os.name == "nt" else {"start_new_session": True})
+    # A descendant can inherit a pipe and keep communicate() blocked after its
+    # shell is killed. A file also preserves partial output without that wait.
+    with tempfile.TemporaryFile() as output:
+        proc = subprocess.Popen(
+            cmd, shell=True, cwd=cwd, env=env,
+            stdout=output, stderr=subprocess.STDOUT, **options,
         )
-    except subprocess.TimeoutExpired:
-        return "timeout", None, time.time() - start, ""
-    tail = "\n".join(proc.stdout.strip().splitlines()[-15:])
-    return ("pass" if proc.returncode == 0 else "fail"), proc.returncode, time.time() - start, tail
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            stop_process_tree(proc)
+            status, code = "timeout", None
+        except BaseException:
+            # Stop tests before the caller restores a mutated source file.
+            stop_process_tree(proc)
+            raise
+        else:
+            status = "pass" if proc.returncode == 0 else "fail"
+            code = proc.returncode
+        output.seek(0)
+        text = output.read().decode("utf-8", errors="replace")
+    tail = "\n".join(text.strip().splitlines()[-15:])
+    return status, code, time.monotonic() - start, tail
+
+
+def stop_process_tree(proc: subprocess.Popen) -> None:
+    """Stop the command and its descendants, then reap the command's shell."""
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            )
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # The group has already exited.
+    finally:
+        # taskkill may fail, or the shell may exit during cleanup.
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+
+
+def refresh_mtime(target: Path) -> None:
+    # A restored source must be newer than build output from the mutant.
+    # Leave the access time copied from the backup alone.
+    os.utime(target, ns=(target.stat().st_atime_ns, time.time_ns()))
 
 
 def restore_all(cwd: Path) -> int:
@@ -80,6 +126,7 @@ def restore_all(cwd: Path) -> int:
         if saved.is_file():
             target = cwd / saved.relative_to(backup_root)
             shutil.copy2(saved, target)
+            refresh_mtime(target)
             print(f"restored {target}")
             count += 1
     shutil.rmtree(backup_root)
@@ -134,8 +181,15 @@ def main() -> int:
     results = []
     try:
         for m in mutants:
-            target = cwd / m["file"]
+            target = Path(os.path.normpath(cwd / m["file"]))
             row = {"id": m["id"], "file": m["file"], "why": m["why"]}
+            try:
+                rel = target.relative_to(cwd)
+            except ValueError:
+                # Its backup would land outside BACKUP_DIR and could overwrite another file.
+                row.update(outcome="INVALID", detail="file is outside --cwd")
+                results.append(row)
+                continue
             if not target.is_file():
                 row.update(outcome="INVALID", detail="file not found")
                 results.append(row)
@@ -155,13 +209,13 @@ def main() -> int:
             mutated = original.replace(find, replace, 1)
             if target.suffix == ".py":
                 try:
-                    compile(mutated, str(target), "exec", dont_inherit=True)
+                    compile(mutated.encode("utf-8"), str(target), "exec", dont_inherit=True)
                 except SyntaxError as exc:
                     row.update(outcome="INVALID", detail=f"{target.name}:{exc.lineno}: {exc.msg}")
                     results.append(row)
                     continue
 
-            saved = backup_root / m["file"]
+            saved = backup_root / rel
             saved.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(target, saved)
             try:
@@ -169,12 +223,14 @@ def main() -> int:
                 status, code, secs, tail = run_cmd(args.cmd, cwd, timeout)
             finally:
                 shutil.copy2(saved, target)
+                refresh_mtime(target)
                 saved.unlink()
 
             if status == "fail":
                 row.update(outcome="KILLED", detail=f"exit {code}")
             elif status == "timeout":
-                row.update(outcome="KILLED", detail="timeout (hang, not an assertion)")
+                row.update(outcome="TIMEOUT", detail="timeout (hang, not an assertion)",
+                           timeout_seconds=timeout)
             elif m.get("equivalent"):
                 row.update(outcome="EQUIVALENT", detail="survived, but marked as behaviour-identical")
             else:
@@ -186,15 +242,22 @@ def main() -> int:
         if backup_root.exists():
             shutil.rmtree(backup_root, ignore_errors=True)
 
-    valid = [r for r in results if r["outcome"] in ("KILLED", "SURVIVED")]
+    valid = [r for r in results if r["outcome"] in ("KILLED", "TIMEOUT", "SURVIVED")]
     killed = [r for r in valid if r["outcome"] == "KILLED"]
+    timed_out = [r for r in valid if r["outcome"] == "TIMEOUT"]
     survived = [r for r in valid if r["outcome"] == "SURVIVED"]
     equivalent = [r for r in results if r["outcome"] == "EQUIVALENT"]
     invalid = [r for r in results if r["outcome"] == "INVALID"]
 
     print()
     if valid:
-        print(f"Mutation score: {len(killed)}/{len(valid)} killed ({100 * len(killed) / len(valid):.0f}%)")
+        detected = len(killed) + len(timed_out)
+        print(f"Mutation score: {detected}/{len(valid)} detected ({100 * detected / len(valid):.0f}%)")
+    if timed_out:
+        print("\nTimed out (hangs, not failed assertions):")
+        for r in timed_out:
+            print(f"  {r['id']}: {r['seconds']:.2f}s elapsed, "
+                  f"limit {r['timeout_seconds']:g}s; {r['why'] or r['file']}")
     if survived:
         print("\nSurvivors (bugs your tests did not notice):")
         for r in survived:
@@ -212,6 +275,7 @@ def main() -> int:
         Path(args.json_out).write_text(json.dumps({
             "command": args.cmd,
             "killed": len(killed), "survived": len(survived),
+            "timeout": len(timed_out),
             "equivalent": len(equivalent), "invalid": len(invalid),
             "results": results,
         }, indent=2), encoding="utf-8")

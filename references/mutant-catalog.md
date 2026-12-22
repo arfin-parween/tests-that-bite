@@ -15,6 +15,7 @@ Avoid crude mutants (delete the body, return null everywhere, throw unconditiona
 8. Async and concurrency
 9. Configuration and constants
 10. Security-relevant behaviour
+11. Dates and times
 
 ---
 
@@ -38,6 +39,7 @@ Avoid crude mutants (delete the body, return null everywhere, throw unconditiona
 | `ms / 1000` | `ms / 100` / `ms` | unit conversion wrong |
 | `a // b` (Py) | `a / b` | integer vs float division |
 | `Math.floor` | `Math.round` | rounding mode changed |
+| `amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)` | `round(amount, 2)` | half-cent ties round differently under the default half-even Decimal context (`Decimal("1.005")` becomes `1.01` vs `1.00`) |
 | `+ tax` | `- tax` | sign flip |
 | `percent / 100` | `percent` | percentage treated as fraction |
 
@@ -96,6 +98,10 @@ Avoid crude mutants (delete the body, return null everywhere, throw unconditiona
 | `db.commit()` | removed | write silently dropped |
 | event emitted after success | emitted before | notification for a failed action |
 | `user.updated_at = now()` | removed | audit trail missing |
+| `send_receipt(to=order.receipt_contact)` | `send_receipt(to=order.shipping_contact)` | receipt uses the shipping contact instead when the two differ |
+| `export_summary(include_totals=options.include_totals)` | `export_summary(include_totals=True)` | the export includes totals even when the caller turns them off |
+
+For a mocked collaborator, `assert_called_once()` passes for these mutants as well as the originals. Use inputs that differ and check the exact arguments: with distinct receipt and shipping contacts, assert `send_receipt.assert_called_once_with(to="receipt@example.test")`; with totals turned off, assert `export_summary.assert_called_once_with(include_totals=False)`.
 
 ## 8. Async and concurrency
 | Original | Mutant | Bug it simulates |
@@ -125,6 +131,12 @@ Worth planting whenever the code touches auth, input, or money; survivors here m
 | `role in allowed_roles` | `True` | authorization bypass |
 
 ---
+
+## 11. Dates and times
+| Original | Mutant | Bug it simulates |
+|---|---|---|
+| `add_calendar_month(day)` (clamp to the last valid day) | `day + timedelta(days=30)` | a monthly renewal on `2024-01-31` lands on `2024-02-29` vs `2024-03-01` |
+| `when.astimezone(timezone.utc)` | `when.replace(tzinfo=timezone.utc)` | relabelling an aware time changes the instant: `2024-03-10 03:30` in `America/New_York` becomes `07:30 UTC` vs `03:30 UTC` |
 
 ## Is it equivalent?
 A mutant is equivalent when no input can make it behave differently. Common cases:
