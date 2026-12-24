@@ -29,6 +29,9 @@ Avoid crude mutants (delete the body, return null everywhere, throw unconditiona
 | `slice(0, n)` | `slice(0, n - 1)` | truncated page / result |
 | `age >= 18` | `age > 18` | birthday edge case |
 | `date < deadline` | `date <= deadline` | inclusive vs exclusive dates |
+| `if not items: return []` | guard removed | empty input crashes or is silently accepted instead of returning nothing |
+| `for i in range(len(items) - 1)` | `range(len(items))` | the pairwise loop runs off the end on the last item |
+| `has_next = offset + limit < total` | `offset + limit <= total` | the last page promises another page that is empty |
 
 ## 2. Arithmetic and units
 | Original | Mutant | Bug it simulates |
@@ -42,6 +45,7 @@ Avoid crude mutants (delete the body, return null everywhere, throw unconditiona
 | `amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)` | `round(amount, 2)` | half-cent ties round differently under the default half-even Decimal context (`Decimal("1.005")` becomes `1.01` vs `1.00`) |
 | `+ tax` | `- tax` | sign flip |
 | `percent / 100` | `percent` | percentage treated as fraction |
+| `Decimal("0.10") + Decimal("0.20")` | `0.10 + 0.20` | money as float: the sum is `0.30000000000000004`, not `0.30` |
 
 ## 3. Conditions and logic
 | Original | Mutant | Bug it simulates |
@@ -100,6 +104,8 @@ Avoid crude mutants (delete the body, return null everywhere, throw unconditiona
 | `user.updated_at = now()` | removed | audit trail missing |
 | `send_receipt(to=order.receipt_contact)` | `send_receipt(to=order.shipping_contact)` | receipt uses the shipping contact instead when the two differ |
 | `export_summary(include_totals=options.include_totals)` | `export_summary(include_totals=True)` | the export includes totals even when the caller turns them off |
+| `if processed.exists(key): return` | guard removed | a retry charges or emails twice; one request key leaves one charge, not two |
+| `transaction(): write(); notify()` | `write(); notify()` | the notification fails, but the write stays committed instead of being rolled back |
 
 For a mocked collaborator, `assert_called_once()` passes for these mutants as well as the originals. Use inputs that differ and check the exact arguments: with distinct receipt and shipping contacts, assert `send_receipt.assert_called_once_with(to="receipt@example.test")`; with totals turned off, assert `export_summary.assert_called_once_with(include_totals=False)`.
 
@@ -137,6 +143,15 @@ Worth planting whenever the code touches auth, input, or money; survivors here m
 |---|---|---|
 | `add_calendar_month(day)` (clamp to the last valid day) | `day + timedelta(days=30)` | a monthly renewal on `2024-01-31` lands on `2024-02-29` vs `2024-03-01` |
 | `when.astimezone(timezone.utc)` | `when.replace(tzinfo=timezone.utc)` | relabelling an aware time changes the instant: `2024-03-10 03:30` in `America/New_York` becomes `07:30 UTC` vs `03:30 UTC` |
+| `(end.astimezone(UTC) - start.astimezone(UTC))` | `end - start` with the same `ZoneInfo` | a DST jump becomes elapsed time: `2024-03-10 01:30` to `03:30` New York is 1 hour, not 2 |
+| `a.astimezone(UTC) <= b.astimezone(UTC)` | `a <= b` when one side is naive | `TypeError: can't compare offset-naive and offset-aware datetimes` |
+| `now = clock.now(); created_at = now; expires = now + ttl` | `created_at = clock.now(); expires = clock.now() + ttl` | the clock moves between calls, so expires - created_at is 5:05 instead of 5:00 with a five-minute TTL |
+
+Fixed inputs for these rows: `start = datetime(2024, 3, 10, 1, 30, tzinfo=ZoneInfo("America/New_York"))`
+and `end = datetime(2024, 3, 10, 3, 30, tzinfo=ZoneInfo("America/New_York"))` give a 1-hour
+UTC difference but a 2-hour wall-clock difference. `datetime(2024, 1, 1, 12, tzinfo=UTC) <=
+datetime(2024, 1, 1, 12)` is the mixed-pair `TypeError` case. The float sum `0.10 + 0.20` is
+`0.30000000000000004`.
 
 ## Is it equivalent?
 A mutant is equivalent when no input can make it behave differently. Common cases:
