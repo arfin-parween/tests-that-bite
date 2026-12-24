@@ -105,7 +105,7 @@ Avoid crude mutants (delete the body, return null everywhere, throw unconditiona
 | `send_receipt(to=order.receipt_contact)` | `send_receipt(to=order.shipping_contact)` | receipt uses the shipping contact instead when the two differ |
 | `export_summary(include_totals=options.include_totals)` | `export_summary(include_totals=True)` | the export includes totals even when the caller turns them off |
 | `if processed.exists(key): return` | guard removed | a retry charges or emails twice; one request key leaves one charge, not two |
-| `write(); notify(); rollback on failure` | `write(); notify()` with no rollback | the notification fails, but the write is still committed or its error is swallowed |
+| `transaction(): write(); notify()` | `write(); notify()` | the notification fails, but the write stays committed instead of being rolled back |
 
 For a mocked collaborator, `assert_called_once()` passes for these mutants as well as the originals. Use inputs that differ and check the exact arguments: with distinct receipt and shipping contacts, assert `send_receipt.assert_called_once_with(to="receipt@example.test")`; with totals turned off, assert `export_summary.assert_called_once_with(include_totals=False)`.
 
@@ -145,7 +145,7 @@ Worth planting whenever the code touches auth, input, or money; survivors here m
 | `when.astimezone(timezone.utc)` | `when.replace(tzinfo=timezone.utc)` | relabelling an aware time changes the instant: `2024-03-10 03:30` in `America/New_York` becomes `07:30 UTC` vs `03:30 UTC` |
 | `(end.astimezone(UTC) - start.astimezone(UTC))` | `end - start` with the same `ZoneInfo` | a DST jump becomes elapsed time: `2024-03-10 01:30` to `03:30` New York is 1 hour, not 2 |
 | `a.astimezone(UTC) <= b.astimezone(UTC)` | `a <= b` when one side is naive | `TypeError: can't compare offset-naive and offset-aware datetimes` |
-| `now = clock.now(); expires = now + ttl` | `expires = clock.now() + ttl` | a second `now()` moves the deadline: a clock going from `12:00:00` to `12:00:05` gives `12:05:00` vs `12:05:05` with a five-minute TTL |
+| `now = clock.now(); created_at = now; expires = now + ttl` | `created_at = clock.now(); expires = clock.now() + ttl` | the clock moves between calls, so expires - created_at is 5:05 instead of 5:00 with a five-minute TTL |
 
 Fixed inputs for these rows: `start = datetime(2024, 3, 10, 1, 30, tzinfo=ZoneInfo("America/New_York"))`
 and `end = datetime(2024, 3, 10, 3, 30, tzinfo=ZoneInfo("America/New_York"))` give a 1-hour
